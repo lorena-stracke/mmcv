@@ -109,7 +109,8 @@ class MultiScaleDeformableAttnFunction(Function):
 def multi_scale_deformable_attn_pytorch(
         value: torch.Tensor, value_spatial_shapes: torch.Tensor,
         sampling_locations: torch.Tensor,
-        attention_weights: torch.Tensor) -> torch.Tensor:
+        attention_weights: torch.Tensor,
+        deterministic: bool = False) -> torch.Tensor:
     """CPU version of multi-scale deformable attention.
 
     Args:
@@ -150,12 +151,21 @@ def multi_scale_deformable_attn_pytorch(
         sampling_grid_l_ = sampling_grids[:, :, :,
                                           level].transpose(1, 2).flatten(0, 1)
         # bs*num_heads, embed_dims, num_queries, num_points
-        sampling_value_l_ = F.grid_sample(
-            value_l_,
-            sampling_grid_l_,
-            mode='bilinear',
-            padding_mode='zeros',
-            align_corners=False)
+        if deterministic:
+            old_device = value_l_.device
+            sampling_value_l_ = F.grid_sample(
+                value_l_.cpu(),
+                sampling_grid_l_.cpu(),
+                mode='bilinear',
+                padding_mode='zeros',
+                align_corners=False).to(old_device)
+        else:
+            sampling_value_l_ = F.grid_sample(
+                value_l_,
+                sampling_grid_l_,
+                mode='bilinear',
+                padding_mode='zeros',
+                align_corners=False)
         sampling_value_list.append(sampling_value_l_)
     # (bs, num_queries, num_heads, num_levels, num_points) ->
     # (bs, num_heads, num_queries, num_levels, num_points) ->
@@ -208,7 +218,8 @@ class MultiScaleDeformableAttention(BaseModule):
                  batch_first: bool = False,
                  norm_cfg: Optional[dict] = None,
                  init_cfg: Optional[mmengine.ConfigDict] = None,
-                 value_proj_ratio: float = 1.0):
+                 value_proj_ratio: float = 1.0,
+                 deterministic_head: bool = False):
         super().__init__(init_cfg)
         if embed_dims % num_heads != 0:
             raise ValueError(f'embed_dims must be divisible by num_heads, '
@@ -217,6 +228,7 @@ class MultiScaleDeformableAttention(BaseModule):
         self.norm_cfg = norm_cfg
         self.dropout = nn.Dropout(dropout)
         self.batch_first = batch_first
+        self.deterministic_head = deterministic_head
 
         # you'd better set dim_per_head to a power of 2
         # which is more efficient in the CUDA implementation
@@ -363,14 +375,14 @@ class MultiScaleDeformableAttention(BaseModule):
             raise ValueError(
                 f'Last dim of reference_points must be'
                 f' 2 or 4, but get {reference_points.shape[-1]} instead.')
-        if ((IS_CUDA_AVAILABLE and value.is_cuda)
+        if not self.deterministic_head and ((IS_CUDA_AVAILABLE and value.is_cuda)
                 or (IS_MLU_AVAILABLE and value.is_mlu)):
             output = MultiScaleDeformableAttnFunction.apply(
                 value, spatial_shapes, level_start_index, sampling_locations,
                 attention_weights, self.im2col_step)
         else:
             output = multi_scale_deformable_attn_pytorch(
-                value, spatial_shapes, sampling_locations, attention_weights)
+                value, spatial_shapes, sampling_locations, attention_weights, deterministic=self.deterministic_head)
 
         output = self.output_proj(output)
 
